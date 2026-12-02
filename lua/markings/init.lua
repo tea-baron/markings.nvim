@@ -20,6 +20,32 @@ local M = {}
 ---@type table<integer, MarkingsBufferState>
 local buffer_states = {}
 
+local scroll_key_namespace = vim.api.nvim_create_namespace("markings_viewport_scroll")
+local last_input_was_viewport_scroll = false
+
+local VIEWPORT_SCROLL_KEYS = {
+	[vim.keycode("<ScrollWheelDown>")] = true,
+	[vim.keycode("<ScrollWheelUp>")] = true,
+	[vim.keycode("<ScrollWheelLeft>")] = true,
+	[vim.keycode("<ScrollWheelRight>")] = true,
+	[vim.keycode("<C-e>")] = true,
+	[vim.keycode("<C-y>")] = true,
+}
+
+---@param key string
+---@return boolean
+local function is_viewport_scroll_key(key)
+	if VIEWPORT_SCROLL_KEYS[key] then
+		return true
+	end
+	-- Modified mouse scroll sequences (e.g. <S-ScrollWheelDown>) carry a
+	-- 0x80-prefixed modifier before the 3-byte scroll key suffix.
+	if #key >= 3 and key:byte(1) == 0x80 and VIEWPORT_SCROLL_KEYS[key:sub(-3)] then
+		return true
+	end
+	return false
+end
+
 -- =============================================================================
 -- Buffer & Window Helpers
 -- =============================================================================
@@ -149,16 +175,28 @@ end
 ---@param bufnr integer
 ---@param state MarkingsBufferState
 ---@param cursor_row integer
-local function render_with_cursor_state(bufnr, state, cursor_row)
-	local focus_line = render.render_document(bufnr, state.document, {
+---@param tables_only? boolean
+local function render_with_cursor_state(bufnr, state, cursor_row, tables_only)
+	local is_current_buffer = vim.api.nvim_get_current_buf() == bufnr
+	local prev_view = is_current_buffer and vim.fn.winsaveview() or nil
+	local render_fn = tables_only and render.render_tables_only or render.render_document
+	local focus_line, focus_topfill = render_fn(bufnr, state.document, {
 		unfolded_rows = state.unfolded_tables,
 		cursor_row = cursor_row,
 		table_scroll_offsets = state.table_scroll_offsets,
 	})
-	if focus_line and vim.api.nvim_get_current_buf() == bufnr then
-		local view = vim.fn.winsaveview()
-		if view.topline < focus_line then
-			vim.fn.winrestview({ topline = focus_line })
+	if is_current_buffer and prev_view then
+		if focus_line then
+			local target_topfill = focus_topfill or 0
+			if prev_view.topline ~= focus_line or prev_view.topfill ~= target_topfill then
+				vim.fn.winrestview({ topline = focus_line, topfill = target_topfill })
+			end
+		elseif tables_only then
+			vim.fn.winrestview({
+				topline = prev_view.topline,
+				topfill = prev_view.topfill,
+				skipcol = prev_view.skipcol,
+			})
 		end
 	end
 end
@@ -215,6 +253,9 @@ end
 
 ---@param bufnr integer
 local function sync_cursor_table_state(bufnr)
+	if last_input_was_viewport_scroll then
+		return
+	end
 	local state = buffer_states[bufnr]
 	if not state or not state.enabled or not state.document or not is_normal_mode() then
 		return
@@ -254,7 +295,7 @@ local function sync_cursor_table_state(bufnr)
 	if unfold_changed or next_active_row ~= state.active_table_row then
 		state.unfolded_tables = next_unfolded
 		state.active_table_row = next_active_row
-		render_with_cursor_state(bufnr, state, cursor_row)
+		render_with_cursor_state(bufnr, state, cursor_row, true)
 	end
 end
 
@@ -289,7 +330,7 @@ local function toggle_adjacent_table_or_fallback()
 			local was_unfolded = state.unfolded_tables[table_block.start_row] == true
 			state.unfolded_tables[table_block.start_row] = not was_unfolded or nil
 			state.active_table_row = was_unfolded and cursor_row or nil
-			render_with_cursor_state(bufnr, state, cursor_row)
+			render_with_cursor_state(bufnr, state, cursor_row, true)
 			if not was_unfolded and (cursor_row < table_block.start_row or cursor_row > table_block.end_row) then
 				vim.api.nvim_win_set_cursor(0, { table_block.start_row + 1, 0 })
 			end
@@ -325,6 +366,16 @@ function M.setup(user_options)
 	highlights.apply_default_highlights()
 
 	local augroup = vim.api.nvim_create_augroup("markings", { clear = true })
+
+	-- Track mouse/trackpad wheel and viewport-only scroll keys so CursorMoved
+	-- side effects from `scrolloff` never re-slice tables or snap `topline`.
+	vim.on_key(function(key, typed)
+		if typed ~= "" then
+			last_input_was_viewport_scroll = is_viewport_scroll_key(typed)
+		elseif is_viewport_scroll_key(key) then
+			last_input_was_viewport_scroll = true
+		end
+	end, scroll_key_namespace)
 
 	vim.api.nvim_create_autocmd("ColorScheme", {
 		group = augroup,

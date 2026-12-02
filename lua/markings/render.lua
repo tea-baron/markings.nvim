@@ -4,9 +4,12 @@
 --   1. Code block headers and padding anchor on the code body lines (not the
 --      opening/closing ``` fences), because nvim-treesitter's Markdown query
 --      conceals fence lines via `conceal_lines`.
---   2. Wrapped tables conceal their raw pipe rows with `conceal_lines` and
---      attach the multi-line box with `virt_lines_above = true` on the line
---      below so Neovim 0.12's `smoothscroll` glides smoothly through them.
+--   2. Wrapped tables keep `start_row` unconcealed by `conceal_lines` (hiding
+--      its raw text inline and rendering the bottom border as `virt_text`, with
+--      all preceding box lines in `virt_lines_above = true`), and conceal only
+--      `start_row + 1 .. end_row` with `conceal_lines`. Keeping `conceal_lines`
+--      strictly below the `virt_lines_above` anchor avoids Neovim 0.12's
+--      upward-scroll `topfill` loop when scrolling back over tall tables.
 
 local config = require("markings.config")
 local table_wrap = require("markings.table_wrap")
@@ -14,6 +17,7 @@ local table_wrap = require("markings.table_wrap")
 local M = {}
 
 local render_namespace = vim.api.nvim_create_namespace("markings_render")
+local table_namespace = vim.api.nvim_create_namespace("markings_tables")
 
 local HEADING_HIGHLIGHTS = {
 	"MarkingsH1",
@@ -341,6 +345,7 @@ end
 ---@param max_visible_lines integer|nil
 ---@param table_scroll_offsets table<integer, integer>
 ---@return integer|nil focus_table_line 1-based start line of a tall active table needing top focus
+---@return integer|nil focus_topfill Number of `virt_lines_above` rows to reveal at `focus_table_line`
 local function render_tables(
 	bufnr,
 	tables,
@@ -350,12 +355,11 @@ local function render_tables(
 	max_visible_lines,
 	table_scroll_offsets
 )
-	local line_count = vim.api.nvim_buf_line_count(bufnr)
 	local focus_table_line = nil
+	local focus_topfill = nil
 
 	for _, table_block in ipairs(tables) do
-		local covers_whole_buffer = (table_block.start_row == 0 and table_block.end_row >= line_count - 1)
-		if not unfolded_rows[table_block.start_row] and not covers_whole_buffer then
+		if not unfolded_rows[table_block.start_row] then
 			local is_cursor_inside = cursor_row ~= nil
 				and cursor_row >= table_block.start_row
 				and cursor_row <= table_block.end_row
@@ -370,33 +374,45 @@ local function render_tables(
 			else
 				table_scroll_offsets[table_block.start_row] = nil
 			end
-			if needs_top_focus then
-				focus_table_line = table_block.start_row + 1
-			end
 			if #wrapped_lines > 0 then
-				vim.api.nvim_buf_set_extmark(bufnr, render_namespace, table_block.start_row, 0, {
-					end_row = table_block.end_row,
-					conceal_lines = "",
+				local above_lines = {}
+				for index = 1, #wrapped_lines - 1 do
+					above_lines[index] = wrapped_lines[index]
+				end
+				local bottom_border = wrapped_lines[#wrapped_lines]
+				local start_line = vim.api.nvim_buf_get_lines(
+					bufnr,
+					table_block.start_row,
+					table_block.start_row + 1,
+					false
+				)[1] or ""
+
+				if needs_top_focus then
+					focus_table_line = table_block.start_row + 1
+					focus_topfill = #above_lines
+				end
+
+				vim.api.nvim_buf_set_extmark(bufnr, table_namespace, table_block.start_row, 0, {
+					end_col = #start_line,
+					conceal = "",
+					virt_text = bottom_border,
+					virt_text_pos = "inline",
+					virt_lines = #above_lines > 0 and above_lines or nil,
+					virt_lines_above = true,
 					priority = 130,
 				})
 
-				if table_block.end_row + 1 < line_count then
-					vim.api.nvim_buf_set_extmark(bufnr, render_namespace, table_block.end_row + 1, 0, {
-						virt_lines = wrapped_lines,
-						virt_lines_above = true,
-						priority = 130,
-					})
-				elseif table_block.start_row > 0 then
-					vim.api.nvim_buf_set_extmark(bufnr, render_namespace, table_block.start_row - 1, 0, {
-						virt_lines = wrapped_lines,
-						virt_lines_above = false,
+				if table_block.end_row > table_block.start_row then
+					vim.api.nvim_buf_set_extmark(bufnr, table_namespace, table_block.start_row + 1, 0, {
+						end_row = table_block.end_row,
+						conceal_lines = "",
 						priority = 130,
 					})
 				end
 			end
 		end
 	end
-	return focus_table_line
+	return focus_table_line, focus_topfill
 end
 
 -- =============================================================================
@@ -407,6 +423,7 @@ end
 function M.clear_buffer(bufnr)
 	if vim.api.nvim_buf_is_valid(bufnr) then
 		vim.api.nvim_buf_clear_namespace(bufnr, render_namespace, 0, -1)
+		vim.api.nvim_buf_clear_namespace(bufnr, table_namespace, 0, -1)
 	end
 end
 
@@ -414,17 +431,17 @@ end
 ---@param document MarkingsDocument
 ---@param options? { unfolded_rows?: table<integer, boolean>, cursor_row?: integer, table_scroll_offsets?: table<integer, integer> }
 ---@return integer|nil focus_table_line
-function M.render_document(bufnr, document, options)
+---@return integer|nil focus_topfill
+function M.render_tables_only(bufnr, document, options)
 	if not vim.api.nvim_buf_is_valid(bufnr) then
 		return nil
 	end
-	vim.api.nvim_buf_clear_namespace(bufnr, render_namespace, 0, -1)
+	vim.api.nvim_buf_clear_namespace(bufnr, table_namespace, 0, -1)
 	if vim.api.nvim_buf_line_count(bufnr) == 0 then
 		return nil
 	end
 
 	local text_width = resolve_text_width(bufnr)
-	local rule_width = math.min(text_width, config.options.max_rule_width)
 	local max_table_width = math.min(text_width - 1, config.options.max_table_width)
 	local window = vim.fn.bufwinid(bufnr)
 	local max_visible_lines = window ~= -1 and math.max(8, vim.api.nvim_win_get_height(window) - 2) or nil
@@ -432,12 +449,6 @@ function M.render_document(bufnr, document, options)
 	local cursor_row = options and options.cursor_row or nil
 	local table_scroll_offsets = options and options.table_scroll_offsets or {}
 
-	render_headings(bufnr, document.headings, rule_width, text_width)
-	render_horizontal_rules(bufnr, document.rules, rule_width)
-	render_code_blocks(bufnr, document.code_blocks, text_width)
-	render_quotes(bufnr, document.quotes)
-	render_list_items(bufnr, document.list_items)
-	render_images(bufnr, document.images)
 	return render_tables(
 		bufnr,
 		document.tables,
@@ -447,6 +458,33 @@ function M.render_document(bufnr, document, options)
 		max_visible_lines,
 		table_scroll_offsets
 	)
+end
+
+---@param bufnr integer
+---@param document MarkingsDocument
+---@param options? { unfolded_rows?: table<integer, boolean>, cursor_row?: integer, table_scroll_offsets?: table<integer, integer> }
+---@return integer|nil focus_table_line
+---@return integer|nil focus_topfill
+function M.render_document(bufnr, document, options)
+	if not vim.api.nvim_buf_is_valid(bufnr) then
+		return nil
+	end
+	vim.api.nvim_buf_clear_namespace(bufnr, render_namespace, 0, -1)
+	vim.api.nvim_buf_clear_namespace(bufnr, table_namespace, 0, -1)
+	if vim.api.nvim_buf_line_count(bufnr) == 0 then
+		return nil
+	end
+
+	local text_width = resolve_text_width(bufnr)
+	local rule_width = math.min(text_width, config.options.max_rule_width)
+
+	render_headings(bufnr, document.headings, rule_width, text_width)
+	render_horizontal_rules(bufnr, document.rules, rule_width)
+	render_code_blocks(bufnr, document.code_blocks, text_width)
+	render_quotes(bufnr, document.quotes)
+	render_list_items(bufnr, document.list_items)
+	render_images(bufnr, document.images)
+	return M.render_tables_only(bufnr, document, options)
 end
 
 return M
